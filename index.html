@@ -8,7 +8,6 @@
 *{margin:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;touch-action:none}
 body{overflow:hidden;background:#c5ebf7;color:#174f34;font-family:"Hiragino Maru Gothic ProN","Yu Gothic","Meiryo",sans-serif;font-weight:900}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
-#bg{filter:blur(3px);transform:scale(1.035)}
 #world{cursor:grab}#world:active{cursor:grabbing}
 header,footer{position:fixed;left:0;right:0;text-align:center;pointer-events:none}
 header{top:max(4vh,env(safe-area-inset-top));display:flex;flex-direction:column;align-items:center}
@@ -258,10 +257,7 @@ vec3 color=base*light*occlusion;
 color+=vec3(.95,.995,1.)*refl*(visibility*spec+edge*.26+pow(max(dot(N,normalize(vec3(-.51,.41,1.))),0.),17.)*.26);
 color+=vec3(.99,.92,.44)*edge*max(0.,N.y)*.13;
 if(m==9)color+=vec3(.12,.085,0);
-// Store defocus in coverage for the macro pass. Opaque at the focal plane.
-float haze=smoothstep(.105,1.05,-ahead)*smoothstep(.74,1.,lens.z);
-float coverage=1.-.70*haze;
-pixel=vec4(mix(color,vec3(.72,.83,.71),.29*haze)*coverage,coverage);
+pixel=vec4(color,1.);
 }
 `),depth=link(vert,`#version 300 es
 precision highp float;void main(){}`);
@@ -274,53 +270,25 @@ gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map,0);
 gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE);
 if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error('depth');
 const vb=gl.createBuffer(),ib=gl.createBuffer();
-// Use a small pyramid of the rendered view for soft, out-of-focus foliage.
-const macroProgram=link(shader(gl.VERTEX_SHADER,`#version 300 es
-out vec2 uv;
-void main(){
-uv=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));
-gl_Position=vec4(uv*2.-1.,0.,1.);
-}`),`#version 300 es
-precision highp float;
-in vec2 uv;
-uniform sampler2D photo;
-uniform float amount;
-out vec4 col;
-void main(){
-vec4 sharp=textureLod(photo,uv,0.);
-float level=amount*smoothstep(.04,.74,1.-sharp.a);
-vec4 blur=textureLod(photo,uv,level);
-float opacity=smoothstep(.012,.46,sharp.a);
-col=vec4(blur.rgb/max(.003,blur.a),opacity);
-}`);
-const photo=gl.createTexture(),lod=gl.getUniformLocation(macroProgram.p,'amount');
-gl.useProgram(macroProgram.p);gl.uniform1i(gl.getUniformLocation(macroProgram.p,'photo'),1);
-let photoW=0,photoH=0;
-function softFocus(){
-const w=canvas.width,h=canvas.height;
-gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,photo);
-if(w!==photoW||h!==photoH){
-gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
-for(const wrap of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,wrap,gl.CLAMP_TO_EDGE);
-gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
-photoW=w;photoH=h
-}
-gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,w,h);gl.generateMipmap(gl.TEXTURE_2D);
-gl.disable(gl.DEPTH_TEST);gl.useProgram(macroProgram.p);
-gl.uniform1f(lod,Math.max(0,(cam[10]-.74)/.26)*Math.log2(Math.max(3,Math.min(w,h)*.016)));
-gl.drawArrays(gl.TRIANGLES,0,3);gl.enable(gl.DEPTH_TEST);gl.activeTexture(gl.TEXTURE0)
-}
 gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
 for(let i=0;i<4;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,48,i*12)}
 gl.enable(gl.DEPTH_TEST);
 const mem=game.memory.buffer,cam=new Float32Array(mem,game.cameraPtr(),12);
-const panorama=document.createElement('canvas'),garden=bg.getContext('2d');
+const garden=bg.getContext('2d',{alpha:false}),viewLimit=gl.getParameter(gl.MAX_VIEWPORT_DIMS),bufferLimit=gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
 let oldX,oldY;
 function horizon(){
-const x=Math.round((.5+cam[6]/(2*Math.PI))*panorama.width-bg.width/2),y=Math.round(105+cam[7]*295);
+// Paint the visible garden directly at the same density as the plant.
+const W=3328,scale=bg.height/720,span=bg.width/scale;
+const x=Math.round(((.5+cam[6]/(2*Math.PI))*W-span/2)*scale),y=Math.round(cam[7]*295*scale);
 if(x===oldX&&y===oldY)return;
 oldX=x;oldY=y;
-for(let i=-1;i<=Math.ceil(bg.width/panorama.width);i++)garden.drawImage(panorama,i*panorama.width-x,-y)
+for(let i=Math.floor(x/(W*scale));i*W*scale<x+bg.width;i++){
+const off=Math.round(i*W*scale)-x;
+garden.setTransform(scale,0,0,scale,off,-y);
+garden.save();garden.beginPath();garden.rect(0,-150,W,1100);garden.clip();
+paintGarden(garden,W,-off/scale,(bg.width-off)/scale);
+garden.restore()
+}
 }
 function draw(dt){
 const ratio=canvas.width/canvas.height;
@@ -338,22 +306,26 @@ gl.uniform2fv(pass.orbit,cam,4,2);
 gl.uniform4fv(pass.lens,cam,8,4);
 gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0);
 }
-if(cam[10]>.74)softFocus();
 }
 function resize(){
-const w=innerWidth,h=innerHeight,d=Math.min(2,devicePixelRatio,Math.sqrt(1150000/(w*h)));
-canvas.width=w*d;canvas.height=h*d;
-bg.width=Math.round(720*w/h);bg.height=720;oldX=oldY=null;
-if(panorama.height===990)return;
-const b=panorama.getContext('2d'),W=panorama.width=3328,H=panorama.height=990;
-b.fillStyle='#8acff1';b.fillRect(0,0,W,H);
-b.translate(0,105);
+const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1),d=devicePixelRatio||1;
+const factor=Math.min(1,Math.min(viewLimit[0],bufferLimit)/(w*d),Math.min(viewLimit[1],bufferLimit)/(h*d));
+bg.width=canvas.width=Math.round(w*d*factor);
+bg.height=canvas.height=Math.round(h*d*factor);
+oldX=oldY=null;
+}
+function paintGarden(b,W,left,right){
+b.fillStyle='#8acff1';b.fillRect(0,-150,W,1100);
 let seed=77;
 function rand(){return (seed=seed*16807%2147483647)/2147483647}
-function disc(x,y,r,col){b.fillStyle=col;for(let a of [x,x-W,x+W])if(a>=-r&&a<W+r){b.beginPath();b.arc(a,y,r,0,7);b.fill()}}
+function disc(x,y,r,col){
+if(x<left-r)x+=W;else if(x>right+r)x-=W;
+if(x<left-r||x>right+r)return;
+b.fillStyle=col;b.beginPath();b.arc(x,y,r,0,7);b.fill()
+}
 let sky=b.createLinearGradient(0,0,0,520);
 for(let [a,col] of [[0,'#92d6f0'],[.28,'#d9f4f7'],[.54,'#fffae2'],[.67,'#d6e590'],[1,'#81b040']])sky.addColorStop(a,col);
-b.fillStyle=sky;b.fillRect(0,0,W,H);
+b.fillStyle=sky;b.fillRect(0,0,W,950);
 let glow=b.createRadialGradient(.45*W,140,0,.45*W,140,260);
 glow.addColorStop(0,'#ffffeeed');glow.addColorStop(1,'#fffffe00');b.fillStyle=glow;b.fillRect(0,0,W,400);
 const hills=x=>46+33*Math.sin(x*2*Math.PI*9/W)+23*Math.cos(x*2*Math.PI*5/W);
